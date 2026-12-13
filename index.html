@@ -1,1 +1,596 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Desktop Kitten</title>
+  <style>
+    * {
+      margin: 0;
+      padding: 0;
+      box-sizing: border-box;
+      user-select: none;
+    }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: transparent;
+    }
+    canvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+      background: transparent;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="petCanvas"></canvas>
 
+  <script>
+    const canvas = document.getElementById('petCanvas');
+    const ctx = canvas.getContext('2d');
+
+    // Offscreen canvas for accurate per-pixel alpha hit testing
+    const hitCanvas = document.createElement('canvas');
+    const hitCtx = hitCanvas.getContext('2d', { willReadFrequently: true });
+
+    function resizeCanvas() {
+      canvas.width = window.innerWidth;
+      canvas.height = window.innerHeight;
+      hitCanvas.width = window.innerWidth;
+      hitCanvas.height = window.innerHeight;
+    }
+    resizeCanvas();
+    window.addEventListener('resize', resizeCanvas);
+
+    // Load sprites (supports optional groom.png if added later)
+    const spriteSources = {
+      idle: './sprites/idle.png',
+      walk: './sprites/walk.png',
+      play: './sprites/play.png',
+      sleep: './sprites/sleep.png',
+      groom: './sprites/groom.png'
+    };
+
+    const sprites = {};
+    let hasCustomGroom = false;
+
+    Object.entries(spriteSources).forEach(([key, src]) => {
+      const img = new Image();
+      img.onload = () => {
+        sprites[key] = img;
+        if (key === 'groom') hasCustomGroom = true;
+      };
+      img.onerror = () => {
+        if (key !== 'groom') {
+          console.warn(`Missing sprite: ${src}`);
+        }
+      };
+      img.src = src;
+    });
+
+    // Pet configuration & state machine
+    const PET_SIZE = 135; // Rendered width/height in CSS pixels
+    const FOOT_PADDING = 6; // Slight offset so paws rest cleanly on top edge of taskbar
+    const GRAVITY = 1650; // px/s^2
+    const SLEEP_TIMEOUT_MS = 45000; // 45 seconds of inactivity triggers sleep
+
+    const pet = {
+      x: Math.max(120, window.innerWidth * 0.65),
+      y: window.innerHeight - PET_SIZE + FOOT_PADDING,
+      vx: 0,
+      vy: 0,
+      width: PET_SIZE,
+      height: PET_SIZE,
+      facingRight: false, // Original walk.png and play.png face left
+      state: 'IDLE', // IDLE | WALK | PLAY | JUMP | GROOM | SLEEP | DRAG
+      stateTimer: 3.0,
+      animTime: 0,
+      lastInteractionTime: performance.now(),
+      isDragging: false,
+      dragOffsetX: 0,
+      dragOffsetY: 0,
+      dragHistory: [],
+      chaseMode: false,
+      chaseTimer: 0,
+      particleCooldown: 0
+    };
+
+    const cursor = { x: -9999, y: -9999 };
+    const particles = [];
+    let isClickThrough = true;
+
+    function getGroundY() {
+      return canvas.height - pet.height + FOOT_PADDING;
+    }
+
+    function setClickThrough(ignore) {
+      if (isClickThrough !== ignore) {
+        isClickThrough = ignore;
+        window.electronAPI?.setIgnoreMouseEvents(ignore, ignore ? { forward: true } : undefined);
+      }
+    }
+
+    function registerInteraction() {
+      pet.lastInteractionTime = performance.now();
+    }
+
+    function setState(newState, duration = null) {
+      pet.state = newState;
+      pet.animTime = 0;
+
+      switch (newState) {
+        case 'IDLE':
+          pet.vx = 0;
+          pet.stateTimer = duration ?? (2.5 + Math.random() * 3.5);
+          break;
+
+        case 'WALK': {
+          const speed = 75 + Math.random() * 45;
+          // Turn around near screen edges
+          if (pet.x < 80) pet.facingRight = true;
+          else if (pet.x > canvas.width - pet.width - 80) pet.facingRight = false;
+          else pet.facingRight = Math.random() < 0.5;
+
+          pet.vx = pet.facingRight ? speed : -speed;
+          pet.stateTimer = duration ?? (2.5 + Math.random() * 4.0);
+          break;
+        }
+
+        case 'PLAY':
+          pet.stateTimer = duration ?? (4.5 + Math.random() * 3.0);
+          if (pet.y >= getGroundY() - 2) {
+            pet.vy = -260; // Playful pounce hop
+          }
+          break;
+
+        case 'JUMP':
+          if (pet.y >= getGroundY() - 2) {
+            pet.vy = -(520 + Math.random() * 160);
+            pet.vx = (pet.facingRight ? 1 : -1) * (120 + Math.random() * 80);
+          }
+          pet.stateTimer = 2.0;
+          break;
+
+        case 'GROOM':
+          pet.vx = 0;
+          pet.stateTimer = duration ?? 5.5;
+          break;
+
+        case 'SLEEP':
+          pet.vx = 0;
+          pet.chaseMode = false;
+          pet.stateTimer = Infinity;
+          break;
+
+        case 'DRAG':
+          pet.vx = 0;
+          pet.vy = 0;
+          pet.chaseMode = false;
+          break;
+      }
+    }
+
+    function pickNextAutonomousState() {
+      const idleElapsed = performance.now() - pet.lastInteractionTime;
+      if (idleElapsed >= SLEEP_TIMEOUT_MS) {
+        setState('SLEEP');
+        return;
+      }
+
+      const roll = Math.random();
+      if (roll < 0.35) setState('WALK');
+      else if (roll < 0.62) setState('IDLE');
+      else if (roll < 0.80) setState('GROOM');
+      else if (roll < 0.92) setState('PLAY');
+      else setState('JUMP');
+    }
+
+    // Particle spawners (hearts, grooming sparkles, sleep Zzz)
+    function spawnParticles(type, count = 1) {
+      for (let i = 0; i < count; i++) {
+        const spreadX = (Math.random() - 0.5) * (pet.width * 0.55);
+        particles.push({
+          type,
+          x: pet.x + pet.width * 0.5 + spreadX,
+          y: pet.y + pet.height * 0.25 + (Math.random() - 0.5) * 15,
+          vx: (Math.random() - 0.5) * 28,
+          vy: -(32 + Math.random() * 28),
+          alpha: 1,
+          size: type === 'zzz' ? 15 + Math.random() * 6 : 14 + Math.random() * 6,
+          life: 0,
+          maxLife: 1.4 + Math.random() * 0.6
+        });
+      }
+    }
+
+    // Poll global cursor position so kitten reacts even when window is click-through
+    setInterval(async () => {
+      if (!window.electronAPI) return;
+      const pos = await window.electronAPI.getCursorPos();
+      cursor.x = pos.x;
+      cursor.y = pos.y;
+    }, 50);
+
+    // Tray menu commands
+    window.electronAPI?.onPetCommand((cmd) => {
+      registerInteraction();
+      switch (cmd) {
+        case 'play':
+          pet.chaseMode = true;
+          pet.chaseTimer = 12.0;
+          setState('PLAY', 12.0);
+          spawnParticles('heart', 3);
+          break;
+        case 'groom':
+          pet.chaseMode = false;
+          setState('GROOM', 6.5);
+          spawnParticles('sparkle', 4);
+          break;
+        case 'sleep':
+          pet.chaseMode = false;
+          setState('SLEEP');
+          break;
+        case 'reset':
+          pet.chaseMode = false;
+          pet.x = Math.max(40, Math.min(canvas.width - pet.width - 40, canvas.width * 0.5 - pet.width * 0.5));
+          pet.y = getGroundY();
+          pet.vx = 0;
+          pet.vy = 0;
+          setState('IDLE', 3.0);
+          spawnParticles('heart', 2);
+          break;
+      }
+    });
+
+    window.electronAPI?.onWorkAreaUpdated(() => {
+      resizeCanvas();
+      if (pet.y > getGroundY()) {
+        pet.y = getGroundY();
+      }
+    });
+
+    // Hit-test helper using the offscreen alpha canvas
+    function isPointOverKitten(clientX, clientY) {
+      const margin = 12;
+      if (
+        clientX < pet.x - margin ||
+        clientX > pet.x + pet.width + margin ||
+        clientY < pet.y - margin ||
+        clientY > pet.y + pet.height + margin
+      ) {
+        return false;
+      }
+      const x = Math.floor(clientX);
+      const y = Math.floor(clientY);
+      if (x < 0 || y < 0 || x >= hitCanvas.width || y >= hitCanvas.height) return false;
+      const pixel = hitCtx.getImageData(x, y, 1, 1).data;
+      return pixel[3] > 20; // True if non-transparent pixel
+    }
+
+    // Mouse interaction: dynamic click-through, click-to-pet, and drag-and-drop
+    let pointerDownPos = null;
+    let draggedDistance = 0;
+
+    window.addEventListener('mousemove', (e) => {
+      cursor.x = e.clientX;
+      cursor.y = e.clientY;
+
+      if (pet.isDragging) {
+        setClickThrough(false);
+        draggedDistance += Math.hypot(e.movementX, e.movementY);
+        pet.x = Math.max(0, Math.min(canvas.width - pet.width, e.clientX - pet.dragOffsetX));
+        pet.y = Math.max(0, Math.min(getGroundY(), e.clientY - pet.dragOffsetY));
+
+        pet.dragHistory.push({ x: pet.x, y: pet.y, t: performance.now() });
+        if (pet.dragHistory.length > 5) pet.dragHistory.shift();
+        return;
+      }
+
+      const overKitten = isPointOverKitten(e.clientX, e.clientY);
+      setClickThrough(!overKitten);
+    });
+
+    window.addEventListener('mousedown', (e) => {
+      if (e.button !== 0) return;
+      if (!isPointOverKitten(e.clientX, e.clientY)) return;
+
+      registerInteraction();
+      pointerDownPos = { x: e.clientX, y: e.clientY };
+      draggedDistance = 0;
+      pet.isDragging = true;
+      pet.dragOffsetX = e.clientX - pet.x;
+      pet.dragOffsetY = e.clientY - pet.y;
+      pet.dragHistory = [{ x: pet.x, y: pet.y, t: performance.now() }];
+      setState('DRAG');
+      setClickThrough(false);
+    });
+
+    window.addEventListener('mouseup', (e) => {
+      if (!pet.isDragging) return;
+      pet.isDragging = false;
+      registerInteraction();
+
+      // Calculate throw velocity if dragged quickly
+      if (pet.dragHistory.length >= 2) {
+        const first = pet.dragHistory[0];
+        const last = pet.dragHistory[pet.dragHistory.length - 1];
+        const dt = Math.max(0.016, (last.t - first.t) / 1000);
+        pet.vx = Math.max(-700, Math.min(700, (last.x - first.x) / dt * 0.45));
+        pet.vy = Math.max(-500, Math.min(500, (last.y - first.y) / dt * 0.45));
+      }
+
+      // If it was a simple left-click (minimal drag), trigger hearts or grooming
+      if (draggedDistance < 8 && pointerDownPos) {
+        spawnParticles('heart', 4);
+        if (Math.random() < 0.45) {
+          setState('GROOM', 4.5);
+        } else {
+          setState('PLAY', 3.5);
+        }
+      } else {
+        // Released in mid-air -> fall with gravity
+        pet.state = 'JUMP';
+      }
+
+      const overKitten = isPointOverKitten(e.clientX, e.clientY);
+      setClickThrough(!overKitten);
+    });
+
+    // Main simulation & rendering loop
+    let lastTime = performance.now();
+
+    function update(dt) {
+      pet.animTime += dt;
+      pet.particleCooldown -= dt;
+
+      const groundY = getGroundY();
+      const petCenterX = pet.x + pet.width * 0.5;
+      const petCenterY = pet.y + pet.height * 0.5;
+      const distToCursor = Math.hypot(cursor.x - petCenterX, cursor.y - petCenterY);
+
+      // Wake up if cursor nudges sleeping kitten closely
+      if (pet.state === 'SLEEP' && distToCursor < 55) {
+        registerInteraction();
+        setState('IDLE', 2.0);
+      }
+
+      // Occasionally chase nearby cursor when awake and on the ground
+      if (
+        !pet.isDragging &&
+        pet.state !== 'SLEEP' &&
+        pet.state !== 'DRAG' &&
+        distToCursor < 230 &&
+        cursor.y > canvas.height - 260 &&
+        Math.random() < 0.012
+      ) {
+        pet.chaseMode = true;
+        pet.chaseTimer = 4.0;
+        if (pet.state !== 'PLAY') setState('PLAY', 4.0);
+      }
+
+      if (pet.chaseMode) {
+        pet.chaseTimer -= dt;
+        if (pet.chaseTimer <= 0) {
+          pet.chaseMode = false;
+        }
+      }
+
+      // State behavior updates
+      if (!pet.isDragging) {
+        if (pet.state === 'WALK') {
+          pet.x += pet.vx * dt;
+          if (pet.x <= 12) {
+            pet.x = 12;
+            pet.facingRight = true;
+            pet.vx = Math.abs(pet.vx);
+          } else if (pet.x >= canvas.width - pet.width - 12) {
+            pet.x = canvas.width - pet.width - 12;
+            pet.facingRight = false;
+            pet.vx = -Math.abs(pet.vx);
+          }
+          pet.stateTimer -= dt;
+          if (pet.stateTimer <= 0) pickNextAutonomousState();
+        } else if (pet.state === 'PLAY') {
+          if (pet.chaseMode && cursor.x >= 0) {
+            const dx = cursor.x - petCenterX;
+            if (Math.abs(dx) > 28) {
+              pet.facingRight = dx > 0;
+              pet.vx = (dx > 0 ? 1 : -1) * 195;
+            } else {
+              pet.vx *= 0.85;
+            }
+          } else {
+            // Playful pounce hops along taskbar
+            if (pet.y >= groundY - 1 && Math.random() < 0.03) {
+              pet.vy = -280;
+              pet.vx = (pet.facingRight ? 1 : -1) * 145;
+            }
+          }
+
+          pet.x += pet.vx * dt;
+          pet.stateTimer -= dt;
+          if (pet.stateTimer <= 0 && pet.y >= groundY - 1) {
+            pet.chaseMode = false;
+            pickNextAutonomousState();
+          }
+        } else if (pet.state === 'GROOM') {
+          if (pet.particleCooldown <= 0) {
+            spawnParticles('sparkle', 1);
+            pet.particleCooldown = 0.75;
+          }
+          pet.stateTimer -= dt;
+          if (pet.stateTimer <= 0) pickNextAutonomousState();
+        } else if (pet.state === 'SLEEP') {
+          if (pet.particleCooldown <= 0) {
+            spawnParticles('zzz', 1);
+            pet.particleCooldown = 1.6;
+          }
+        } else if (pet.state === 'IDLE') {
+          pet.stateTimer -= dt;
+          if (pet.stateTimer <= 0) pickNextAutonomousState();
+        }
+
+        // Apply gravity when airborne
+        if (pet.y < groundY || pet.vy < 0) {
+          pet.vy += GRAVITY * dt;
+          pet.y += pet.vy * dt;
+          pet.x += pet.vx * dt;
+
+          // Land on top edge of taskbar with a soft bounce
+          if (pet.y >= groundY) {
+            pet.y = groundY;
+            if (Math.abs(pet.vy) > 190) {
+              pet.vy = -pet.vy * 0.32; // Soft bounce
+              pet.vx *= 0.65;
+            } else {
+              pet.vy = 0;
+              if (pet.state === 'JUMP') {
+                pickNextAutonomousState();
+              }
+            }
+          }
+        }
+
+        // Keep within horizontal screen bounds
+        if (pet.x < 8) {
+          pet.x = 8;
+          pet.vx = Math.abs(pet.vx) * 0.5;
+          pet.facingRight = true;
+        } else if (pet.x > canvas.width - pet.width - 8) {
+          pet.x = canvas.width - pet.width - 8;
+          pet.vx = -Math.abs(pet.vx) * 0.5;
+          pet.facingRight = false;
+        }
+      }
+
+      // Update floating particles
+      for (let i = particles.length - 1; i >= 0; i--) {
+        const p = particles[i];
+        p.life += dt;
+        p.x += p.vx * dt + Math.sin(p.life * 4) * 0.35;
+        p.y += p.vy * dt;
+        p.alpha = Math.max(0, 1 - p.life / p.maxLife);
+        if (p.life >= p.maxLife) {
+          particles.splice(i, 1);
+        }
+      }
+    }
+
+    function getActiveSpriteAndTransform() {
+      let sprite = sprites.idle;
+      let scaleX = 1;
+      let scaleY = 1;
+      let rotation = 0;
+      let offsetY = 0;
+
+      if (pet.state === 'WALK') {
+        sprite = sprites.walk || sprites.idle;
+        scaleX = pet.facingRight ? -1 : 1;
+        // Subtle rhythmic step bobbing
+        offsetY = -Math.abs(Math.sin(pet.animTime * 11)) * 5;
+        rotation = Math.sin(pet.animTime * 11) * 0.04;
+      } else if (pet.state === 'PLAY' || pet.state === 'JUMP') {
+        sprite = sprites.play || sprites.walk || sprites.idle;
+        scaleX = pet.facingRight ? -1 : 1;
+        rotation = (pet.facingRight ? 1 : -1) * Math.sin(pet.animTime * 10) * 0.05;
+      } else if (pet.state === 'SLEEP') {
+        sprite = sprites.sleep || sprites.idle;
+        // Slow sleeping breath
+        const breath = Math.sin(pet.animTime * 2.2) * 0.025;
+        scaleX = 1 + breath;
+        scaleY = 1 - breath * 0.8;
+      } else if (pet.state === 'GROOM') {
+        sprite = (hasCustomGroom && sprites.groom) ? sprites.groom : sprites.idle;
+        // Gentle head-tilt / paw-swipe grooming motion
+        const lickCycle = Math.sin(pet.animTime * 7.5);
+        rotation = lickCycle * 0.09;
+        scaleY = 1 - Math.abs(lickCycle) * 0.04;
+        scaleX = 1 + Math.abs(lickCycle) * 0.03;
+      } else if (pet.state === 'DRAG') {
+        sprite = sprites.play || sprites.idle;
+        rotation = Math.sin(pet.animTime * 14) * 0.08;
+      } else {
+        // IDLE breathing/bobbing
+        sprite = sprites.idle;
+        const breath = Math.sin(pet.animTime * 3.2) * 0.02;
+        scaleY = 1 + breath;
+        scaleX = 1 - breath * 0.5;
+      }
+
+      return { sprite, scaleX, scaleY, rotation, offsetY };
+    }
+
+    function drawPetToContext(targetCtx) {
+      const { sprite, scaleX, scaleY, rotation, offsetY } = getActiveSpriteAndTransform();
+      if (!sprite) return;
+
+      targetCtx.save();
+      // Anchor transformations at bottom-center (paws) so scaling/breathing keeps paws grounded
+      const anchorX = pet.x + pet.width * 0.5;
+      const anchorY = pet.y + pet.height + offsetY;
+
+      targetCtx.translate(anchorX, anchorY);
+      targetCtx.rotate(rotation);
+      targetCtx.scale(scaleX, scaleY);
+
+      targetCtx.drawImage(
+        sprite,
+        -pet.width * 0.5,
+        -pet.height,
+        pet.width,
+        pet.height
+      );
+      targetCtx.restore();
+    }
+
+    function drawParticles() {
+      particles.forEach((p) => {
+        ctx.save();
+        ctx.globalAlpha = p.alpha;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+
+        if (p.type === 'heart') {
+          ctx.font = `${Math.round(p.size)}px "Segoe UI Emoji", sans-serif`;
+          ctx.fillStyle = '#ff6b9d';
+          ctx.fillText('♥', p.x, p.y);
+        } else if (p.type === 'sparkle') {
+          ctx.font = `${Math.round(p.size)}px "Segoe UI Emoji", sans-serif`;
+          ctx.fillStyle = '#ffd166';
+          ctx.fillText('✦', p.x, p.y);
+        } else if (p.type === 'zzz') {
+          ctx.font = `bold ${Math.round(p.size)}px "Segoe UI", sans-serif`;
+          ctx.fillStyle = '#7ec8e3';
+          ctx.strokeStyle = 'rgba(255,255,255,0.85)';
+          ctx.lineWidth = 2.5;
+          ctx.strokeText('Zzz', p.x, p.y);
+          ctx.fillText('Zzz', p.x, p.y);
+        }
+        ctx.restore();
+      });
+    }
+
+    function render() {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      hitCtx.clearRect(0, 0, hitCanvas.width, hitCanvas.height);
+
+      drawPetToContext(ctx);
+      drawPetToContext(hitCtx);
+      drawParticles();
+    }
+
+    function loop(now) {
+      const dt = Math.min(0.05, (now - lastTime) / 1000);
+      lastTime = now;
+
+      update(dt);
+      render();
+      requestAnimationFrame(loop);
+    }
+
+    requestAnimationFrame(loop);
+  </script>
+</body>
+</html>
