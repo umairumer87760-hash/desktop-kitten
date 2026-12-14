@@ -4,24 +4,9 @@
   <meta charset="UTF-8" />
   <title>Desktop Kitten</title>
   <style>
-    * {
-      margin: 0;
-      padding: 0;
-      box-sizing: border-box;
-      user-select: none;
-    }
-    html, body {
-      width: 100%;
-      height: 100%;
-      overflow: hidden;
-      background: transparent;
-    }
-    canvas {
-      display: block;
-      width: 100vw;
-      height: 100vh;
-      background: transparent;
-    }
+    * { margin: 0; padding: 0; box-sizing: border-box; user-select: none; }
+    html, body { width: 100%; height: 100%; overflow: hidden; background: transparent; }
+    canvas { display: block; width: 100vw; height: 100vh; background: transparent; }
   </style>
 </head>
 <body>
@@ -30,11 +15,8 @@
   <script>
     const canvas = document.getElementById('petCanvas');
     const ctx = canvas.getContext('2d');
-
     const hitCanvas = document.createElement('canvas');
     const hitCtx = hitCanvas.getContext('2d', { willReadFrequently: true });
-
-    // Scratch canvas for background removal & edge cleanup
     const keyCanvas = document.createElement('canvas');
     const keyCtx = keyCanvas.getContext('2d', { willReadFrequently: true });
 
@@ -47,7 +29,7 @@
     resizeCanvas();
     window.addEventListener('resize', resizeCanvas);
 
-    // Remove solid white/near-white backgrounds AND dark/black fringe halos
+    // Strip solid white/black backgrounds & dark edge halos
     function cleanSpriteBackground(img) {
       const w = img.naturalWidth || img.width;
       const h = img.naturalHeight || img.height;
@@ -60,16 +42,9 @@
 
       const imageData = keyCtx.getImageData(0, 0, w, h);
       const data = imageData.data;
+      const corners = [0, (w - 1) * 4, (h - 1) * w * 4, ((h - 1) * w + (w - 1)) * 4];
+      let whiteCorners = 0, blackCorners = 0;
 
-      // Sample corners to detect if image has an opaque white or black backdrop
-      const corners = [
-        0,
-        (w - 1) * 4,
-        (h - 1) * w * 4,
-        ((h - 1) * w + (w - 1)) * 4
-      ];
-      let whiteCorners = 0;
-      let blackCorners = 0;
       for (const idx of corners) {
         const r = data[idx], g = data[idx + 1], b = data[idx + 2], a = data[idx + 3];
         if (a > 200 && r > 235 && g > 235 && b > 235) whiteCorners++;
@@ -77,76 +52,62 @@
       }
 
       for (let i = 0; i < data.length; i += 4) {
-        const r = data[i];
-        const g = data[i + 1];
-        const b = data[i + 2];
-        const a = data[i + 3];
+        const r = data[i], g = data[i + 1], b = data[i + 2], a = data[i + 3];
         if (a === 0) continue;
+        const sat = Math.max(r, g, b) - Math.min(r, g, b);
 
-        const maxC = Math.max(r, g, b);
-        const minC = Math.min(r, g, b);
-        const sat = maxC - minC;
-
-        // Key out near-white backdrop pixels if present
-        if (whiteCorners >= 2 && r > 242 && g > 236 && b > 228 && sat < 24) {
+        if (whiteCorners >= 2 && r > 240 && g > 235 && b > 226 && sat < 26) {
           data[i + 3] = 0;
-          continue;
-        }
-
-        // Key out solid black backdrop pixels if present
-        if (blackCorners >= 2 && r < 18 && g < 18 && b < 18) {
+        } else if (blackCorners >= 2 && r < 22 && g < 22 && b < 22) {
           data[i + 3] = 0;
-          continue;
-        }
-
-        // Soften dark/black premultiplied fringe halos around fur edges
-        if (a < 220 && r < 45 && g < 40 && b < 40) {
-          data[i + 3] = Math.round(a * 0.25);
+        } else if (a < 220 && r < 45 && g < 40 && b < 40) {
+          data[i + 3] = Math.round(a * 0.2);
         }
       }
 
       keyCtx.putImageData(imageData, 0, 0);
-
       const cleaned = new Image();
       cleaned.src = keyCanvas.toDataURL('image/png');
       return cleaned;
     }
 
-    const spriteSources = {
-      idle: './sprites/idle.png',
-      walk: './sprites/walk.png',
-      play: './sprites/play.png',
-      sleep: './sprites/sleep.png',
-      groom: './sprites/groom.png'
+    // Automatically detects horizontal sprite sheets (width >= 2 * height)
+    const spriteConfig = {
+      idle:  { sheet: './sprites/idle_sheet.png',  single: './sprites/idle.png',  fps: 6 },
+      walk:  { sheet: './sprites/walk_sheet.png',  single: './sprites/walk.png',  fps: 10 },
+      play:  { sheet: './sprites/play_sheet.png',  single: './sprites/play.png',  fps: 12 },
+      sleep: { sheet: './sprites/sleep_sheet.png', single: './sprites/sleep.png', fps: 4 },
+      groom: { sheet: './sprites/groom_sheet.png', single: './sprites/groom.png', fps: 8 }
     };
 
     const sprites = {};
-    let hasCustomGroom = false;
 
-    Object.entries(spriteSources).forEach(([key, src]) => {
+    function loadAsset(key, url, fallbackUrl, fps) {
       const img = new Image();
       img.onload = () => {
         const cleaned = cleanSpriteBackground(img);
-        cleaned.onload = () => {
-          sprites[key] = cleaned;
-          if (key === 'groom') hasCustomGroom = true;
+        const finalize = () => {
+          const w = cleaned.naturalWidth || cleaned.width;
+          const h = cleaned.naturalHeight || cleaned.height;
+          const frames = w >= h * 1.8 ? Math.max(1, Math.round(w / h)) : 1;
+          sprites[key] = { img: cleaned, frames, fps };
         };
-        // Fallback immediately if data URL is already cached/ready
-        if (cleaned.complete && cleaned.naturalWidth > 0) {
-          sprites[key] = cleaned;
-          if (key === 'groom') hasCustomGroom = true;
-        }
+        if (cleaned.complete && cleaned.naturalWidth > 0) finalize();
+        else cleaned.onload = finalize;
       };
       img.onerror = () => {
-        if (key !== 'groom') console.warn(`Missing sprite: ${src}`);
+        if (fallbackUrl) loadAsset(key, fallbackUrl, null, fps);
       };
-      img.src = src;
+      img.src = url;
+    }
+
+    Object.entries(spriteConfig).forEach(([key, cfg]) => {
+      loadAsset(key, cfg.sheet, cfg.single, cfg.fps);
     });
 
-    // Smaller kitten size so she fits cleanly along the taskbar
     const PET_SIZE = 78;
     const FOOT_PADDING = 4;
-    const GRAVITY = 1500;
+    const GRAVITY = 1550;
     const SLEEP_TIMEOUT_MS = 45000;
 
     const pet = {
@@ -154,12 +115,15 @@
       y: window.innerHeight - PET_SIZE + FOOT_PADDING,
       vx: 0,
       vy: 0,
+      targetVx: 0,
       width: PET_SIZE,
       height: PET_SIZE,
       facingRight: false,
       state: 'IDLE',
       stateTimer: 3.0,
       animTime: 0,
+      squashX: 1,
+      squashY: 1,
       lastInteractionTime: performance.now(),
       isDragging: false,
       dragOffsetX: 0,
@@ -174,9 +138,7 @@
     const particles = [];
     let isClickThrough = true;
 
-    function getGroundY() {
-      return canvas.height - pet.height + FOOT_PADDING;
-    }
+    function getGroundY() { return canvas.height - pet.height + FOOT_PADDING; }
 
     function setClickThrough(ignore) {
       if (isClickThrough !== ignore) {
@@ -185,8 +147,11 @@
       }
     }
 
-    function registerInteraction() {
-      pet.lastInteractionTime = performance.now();
+    function registerInteraction() { pet.lastInteractionTime = performance.now(); }
+
+    function triggerSquash(sx, sy) {
+      pet.squashX = sx;
+      pet.squashY = sy;
     }
 
     function setState(newState, duration = null) {
@@ -195,42 +160,49 @@
 
       switch (newState) {
         case 'IDLE':
-          pet.vx = 0;
-          pet.stateTimer = duration ?? (2.5 + Math.random() * 3.5);
+          pet.targetVx = 0;
+          pet.stateTimer = duration ?? (2.5 + Math.random() * 3.0);
           break;
         case 'WALK': {
-          const speed = 68 + Math.random() * 38;
-          if (pet.x < 60) pet.facingRight = true;
-          else if (pet.x > canvas.width - pet.width - 60) pet.facingRight = false;
+          const speed = 72 + Math.random() * 38;
+          if (pet.x < 70) pet.facingRight = true;
+          else if (pet.x > canvas.width - pet.width - 70) pet.facingRight = false;
           else pet.facingRight = Math.random() < 0.5;
-          pet.vx = pet.facingRight ? speed : -speed;
+          pet.targetVx = pet.facingRight ? speed : -speed;
           pet.stateTimer = duration ?? (3.0 + Math.random() * 4.0);
           break;
         }
         case 'PLAY':
           pet.stateTimer = duration ?? (4.5 + Math.random() * 3.0);
-          if (pet.y >= getGroundY() - 2) pet.vy = -240;
+          if (pet.y >= getGroundY() - 2) {
+            pet.vy = -250;
+            triggerSquash(0.86, 1.16);
+          }
           break;
         case 'JUMP':
           if (pet.y >= getGroundY() - 2) {
-            pet.vy = -(460 + Math.random() * 130);
-            pet.vx = (pet.facingRight ? 1 : -1) * (105 + Math.random() * 65);
+            pet.vy = -(470 + Math.random() * 130);
+            pet.vx = (pet.facingRight ? 1 : -1) * (110 + Math.random() * 65);
+            pet.targetVx = pet.vx;
+            triggerSquash(0.82, 1.22);
           }
           pet.stateTimer = 2.0;
           break;
         case 'GROOM':
-          pet.vx = 0;
+          pet.targetVx = 0;
           pet.stateTimer = duration ?? 5.5;
           break;
         case 'SLEEP':
-          pet.vx = 0;
+          pet.targetVx = 0;
           pet.chaseMode = false;
           pet.stateTimer = Infinity;
           break;
         case 'DRAG':
           pet.vx = 0;
           pet.vy = 0;
+          pet.targetVx = 0;
           pet.chaseMode = false;
+          triggerSquash(0.9, 1.12);
           break;
       }
     }
@@ -250,11 +222,10 @@
 
     function spawnParticles(type, count = 1) {
       for (let i = 0; i < count; i++) {
-        const spreadX = (Math.random() - 0.5) * (pet.width * 0.5);
         particles.push({
           type,
-          x: pet.x + pet.width * 0.5 + spreadX,
-          y: pet.y + pet.height * 0.2,
+          x: pet.x + pet.width * 0.5 + (Math.random() - 0.5) * (pet.width * 0.5),
+          y: pet.y + pet.height * 0.18,
           vx: (Math.random() - 0.5) * 24,
           vy: -(28 + Math.random() * 24),
           alpha: 1,
@@ -302,26 +273,19 @@
     });
 
     function isPointOverKitten(clientX, clientY) {
-      const margin = 8;
-      if (
-        clientX < pet.x - margin ||
-        clientX > pet.x + pet.width + margin ||
-        clientY < pet.y - margin ||
-        clientY > pet.y + pet.height + margin
-      ) return false;
-      const x = Math.floor(clientX);
-      const y = Math.floor(clientY);
+      const m = 8;
+      if (clientX < pet.x - m || clientX > pet.x + pet.width + m ||
+          clientY < pet.y - m || clientY > pet.y + pet.height + m) return false;
+      const x = Math.floor(clientX), y = Math.floor(clientY);
       if (x < 0 || y < 0 || x >= hitCanvas.width || y >= hitCanvas.height) return false;
       return hitCtx.getImageData(x, y, 1, 1).data[3] > 25;
     }
 
-    let pointerDownPos = null;
-    let draggedDistance = 0;
+    let pointerDownPos = null, draggedDistance = 0;
 
     window.addEventListener('mousemove', (e) => {
       cursor.x = e.clientX;
       cursor.y = e.clientY;
-
       if (pet.isDragging) {
         setClickThrough(false);
         draggedDistance += Math.hypot(e.movementX, e.movementY);
@@ -362,6 +326,7 @@
 
       if (draggedDistance < 8 && pointerDownPos) {
         spawnParticles('heart', 4);
+        triggerSquash(1.18, 0.84);
         setState(Math.random() < 0.5 ? 'GROOM' : 'PLAY', 4.5);
       } else {
         pet.state = 'JUMP';
@@ -375,6 +340,10 @@
       pet.animTime += dt;
       pet.particleCooldown -= dt;
 
+      // Spring-back squash & stretch toward (1, 1)
+      pet.squashX += (1 - pet.squashX) * Math.min(1, dt * 12);
+      pet.squashY += (1 - pet.squashY) * Math.min(1, dt * 12);
+
       const groundY = getGroundY();
       const petCenterX = pet.x + pet.width * 0.5;
       const petCenterY = pet.y + pet.height * 0.5;
@@ -382,20 +351,15 @@
 
       if (pet.state === 'SLEEP' && distToCursor < 45) {
         registerInteraction();
+        triggerSquash(1.12, 0.88);
         setState('IDLE', 2.0);
       }
 
-      if (
-        !pet.isDragging &&
-        pet.state !== 'SLEEP' &&
-        pet.state !== 'DRAG' &&
-        distToCursor < 180 &&
-        cursor.y > canvas.height - 220 &&
-        Math.random() < 0.012
-      ) {
+      if (!pet.isDragging && pet.state !== 'SLEEP' && pet.state !== 'DRAG' &&
+          distToCursor < 190 && cursor.y > canvas.height - 230 && Math.random() < 0.014) {
         pet.chaseMode = true;
-        pet.chaseTimer = 4.0;
-        if (pet.state !== 'PLAY') setState('PLAY', 4.0);
+        pet.chaseTimer = 4.5;
+        if (pet.state !== 'PLAY') setState('PLAY', 4.5);
       }
 
       if (pet.chaseMode) {
@@ -404,26 +368,35 @@
       }
 
       if (!pet.isDragging) {
+        // Smooth horizontal acceleration/deceleration
+        pet.vx += (pet.targetVx - pet.vx) * Math.min(1, dt * 9);
+
         if (pet.state === 'WALK') {
           pet.x += pet.vx * dt;
-          if (pet.x <= 10) { pet.x = 10; pet.facingRight = true; pet.vx = Math.abs(pet.vx); }
-          else if (pet.x >= canvas.width - pet.width - 10) {
+          if (pet.x <= 10) {
+            pet.x = 10;
+            pet.facingRight = true;
+            pet.targetVx = Math.abs(pet.targetVx);
+          } else if (pet.x >= canvas.width - pet.width - 10) {
             pet.x = canvas.width - pet.width - 10;
             pet.facingRight = false;
-            pet.vx = -Math.abs(pet.vx);
+            pet.targetVx = -Math.abs(pet.targetVx);
           }
           pet.stateTimer -= dt;
           if (pet.stateTimer <= 0) pickNextAutonomousState();
         } else if (pet.state === 'PLAY') {
           if (pet.chaseMode && cursor.x >= 0) {
             const dx = cursor.x - petCenterX;
-            if (Math.abs(dx) > 24) {
+            if (Math.abs(dx) > 22) {
               pet.facingRight = dx > 0;
-              pet.vx = (dx > 0 ? 1 : -1) * 165;
-            } else pet.vx *= 0.85;
-          } else if (pet.y >= groundY - 1 && Math.random() < 0.03) {
-            pet.vy = -240;
-            pet.vx = (pet.facingRight ? 1 : -1) * 120;
+              pet.targetVx = (dx > 0 ? 1 : -1) * 175;
+            } else {
+              pet.targetVx = 0;
+            }
+          } else if (pet.y >= groundY - 1 && Math.random() < 0.032) {
+            pet.vy = -255;
+            pet.vx = (pet.facingRight ? 1 : -1) * 130;
+            triggerSquash(0.86, 1.15);
           }
           pet.x += pet.vx * dt;
           pet.stateTimer -= dt;
@@ -434,7 +407,7 @@
         } else if (pet.state === 'GROOM') {
           if (pet.particleCooldown <= 0) {
             spawnParticles('sparkle', 1);
-            pet.particleCooldown = 0.7;
+            pet.particleCooldown = 0.65;
           }
           pet.stateTimer -= dt;
           if (pet.stateTimer <= 0) pickNextAutonomousState();
@@ -448,17 +421,21 @@
           if (pet.stateTimer <= 0) pickNextAutonomousState();
         }
 
+        // Gravity + landing squash
         if (pet.y < groundY || pet.vy < 0) {
           pet.vy += GRAVITY * dt;
           pet.y += pet.vy * dt;
           pet.x += pet.vx * dt;
           if (pet.y >= groundY) {
             pet.y = groundY;
-            if (Math.abs(pet.vy) > 170) {
+            if (Math.abs(pet.vy) > 160) {
+              triggerSquash(1.22, 0.78);
               pet.vy = -pet.vy * 0.3;
               pet.vx *= 0.65;
+              pet.targetVx = 0;
             } else {
               pet.vy = 0;
+              pet.targetVx = 0;
               if (pet.state === 'JUMP') pickNextAutonomousState();
             }
           }
@@ -477,108 +454,91 @@
       }
     }
 
-    // Procedural animated limbs/tail overlay so movement feels alive beyond a single frame
-    function drawProceduralMotion(targetCtx, scaleX, offsetY) {
-      const cx = pet.x + pet.width * 0.5;
-      const baseY = pet.y + pet.height + offsetY;
-      const dir = scaleX < 0 ? -1 : 1;
+    function getActiveFrameAndTransform() {
+      const key =
+        pet.state === 'WALK' ? 'walk' :
+        (pet.state === 'PLAY' || pet.state === 'JUMP' || pet.state === 'DRAG') ? 'play' :
+        pet.state === 'SLEEP' ? 'sleep' :
+        (pet.state === 'GROOM' && sprites.groom) ? 'groom' : 'idle';
 
-      targetCtx.save();
-      targetCtx.translate(cx, baseY);
-
-      if (pet.state === 'WALK' || pet.state === 'PLAY') {
-        const phase = pet.animTime * (pet.state === 'PLAY' ? 16 : 12);
-        const stride = Math.sin(phase) * (pet.width * 0.14);
-        const lift = Math.max(0, Math.cos(phase)) * 6;
-
-        // Animated paw-step indicators along the taskbar edge
-        targetCtx.fillStyle = 'rgba(235, 203, 166, 0.85)';
-        targetCtx.beginPath();
-        targetCtx.ellipse(-dir * 12 + stride, -3 - lift, 5, 3, 0, 0, Math.PI * 2);
-        targetCtx.ellipse(dir * 12 - stride, -3, 5, 3, 0, 0, Math.PI * 2);
-        targetCtx.fill();
-      } else if (pet.state === 'GROOM') {
-        // Animated paw swipe near face
-        const swipe = Math.sin(pet.animTime * 11);
-        targetCtx.strokeStyle = 'rgba(242, 214, 180, 0.9)';
-        targetCtx.lineWidth = 3;
-        targetCtx.lineCap = 'round';
-        targetCtx.beginPath();
-        targetCtx.moveTo(dir * 6, -pet.height * 0.42);
-        targetCtx.quadraticCurveTo(
-          dir * (18 + swipe * 8),
-          -pet.height * 0.56,
-          dir * 10,
-          -pet.height * 0.66
-        );
-        targetCtx.stroke();
-      }
-
-      targetCtx.restore();
-    }
-
-    function getActiveSpriteAndTransform() {
-      let sprite = sprites.idle;
-      let scaleX = 1;
-      let scaleY = 1;
-      let rotation = 0;
-      let offsetY = 0;
+      const asset = sprites[key] || sprites.idle;
+      let scaleX = 1, scaleY = 1, rotation = 0, offsetY = 0;
 
       if (pet.state === 'WALK') {
-        sprite = sprites.walk || sprites.idle;
         scaleX = pet.facingRight ? -1 : 1;
-        const cycle = pet.animTime * 12;
-        offsetY = -Math.abs(Math.sin(cycle)) * 4.5;
-        scaleY = 1 + Math.cos(cycle * 2) * 0.045;
-        rotation = Math.sin(cycle) * 0.06;
+        const cycle = pet.animTime * 13;
+        offsetY = -Math.abs(Math.sin(cycle)) * 4;
+        scaleY = 1 + Math.cos(cycle * 2) * 0.04;
+        rotation = Math.sin(cycle) * 0.05;
       } else if (pet.state === 'PLAY' || pet.state === 'JUMP') {
-        sprite = sprites.play || sprites.walk || sprites.idle;
         scaleX = pet.facingRight ? -1 : 1;
         const pounce = Math.sin(pet.animTime * 14);
-        scaleY = 1 - pounce * 0.06;
-        rotation = (pet.facingRight ? 1 : -1) * pounce * 0.09;
+        rotation = (pet.facingRight ? 1 : -1) * pounce * 0.08;
       } else if (pet.state === 'SLEEP') {
-        sprite = sprites.sleep || sprites.idle;
-        const breath = Math.sin(pet.animTime * 2.4) * 0.04;
+        const breath = Math.sin(pet.animTime * 2.2) * 0.045;
         scaleX = 1 + breath;
-        scaleY = 1 - breath * 0.7;
+        scaleY = 1 - breath * 0.75;
       } else if (pet.state === 'GROOM') {
-        sprite = (hasCustomGroom && sprites.groom) ? sprites.groom : sprites.idle;
-        const lick = Math.sin(pet.animTime * 8.5);
-        rotation = lick * 0.13;
+        const lick = Math.sin(pet.animTime * 9);
+        rotation = lick * 0.14;
         scaleY = 1 - Math.abs(lick) * 0.05;
         scaleX = 1 + Math.abs(lick) * 0.04;
       } else if (pet.state === 'DRAG') {
-        sprite = sprites.play || sprites.idle;
-        rotation = Math.sin(pet.animTime * 16) * 0.14;
+        rotation = Math.sin(pet.animTime * 16) * 0.15;
       } else {
-        sprite = sprites.idle;
-        const breath = Math.sin(pet.animTime * 3.4) * 0.03;
+        const breath = Math.sin(pet.animTime * 3.2) * 0.03;
         scaleY = 1 + breath;
-        scaleX = 1 - breath * 0.6;
+        scaleX = 1 - breath * 0.5;
       }
 
-      return { sprite, scaleX, scaleY, rotation, offsetY };
+      return {
+        asset,
+        scaleX: scaleX * pet.squashX,
+        scaleY: scaleY * pet.squashY,
+        rotation,
+        offsetY
+      };
     }
 
-    function drawPetToContext(targetCtx, includeMotionOverlay = false) {
-      const { sprite, scaleX, scaleY, rotation, offsetY } = getActiveSpriteAndTransform();
-      if (!sprite) return;
+    function drawPetToContext(targetCtx, isVisibleCanvas) {
+      const { asset, scaleX, scaleY, rotation, offsetY } = getActiveFrameAndTransform();
+      if (!asset || !asset.img) return;
+
+      const { img, frames, fps } = asset;
+      const frameIndex = frames > 1 ? Math.floor(pet.animTime * fps) % frames : 0;
+      const srcW = (img.naturalWidth || img.width) / frames;
+      const srcH = img.naturalHeight || img.height;
 
       targetCtx.save();
       const anchorX = pet.x + pet.width * 0.5;
       const anchorY = pet.y + pet.height + offsetY;
-
       targetCtx.translate(anchorX, anchorY);
       targetCtx.rotate(rotation);
       targetCtx.scale(scaleX, scaleY);
 
-      targetCtx.drawImage(sprite, -pet.width * 0.5, -pet.height, pet.width, pet.height);
-      targetCtx.restore();
+      targetCtx.drawImage(
+        img,
+        frameIndex * srcW, 0, srcW, srcH,
+        -pet.width * 0.5, -pet.height, pet.width, pet.height
+      );
 
-      if (includeMotionOverlay) {
-        drawProceduralMotion(targetCtx, scaleX, offsetY);
+      // Subtle blink overlay during IDLE when using a single-frame sprite
+      if (isVisibleCanvas && frames === 1 && pet.state === 'IDLE') {
+        const blinkCycle = pet.animTime % 4.2;
+        if (blinkCycle > 3.95) {
+          targetCtx.strokeStyle = '#6b4f3a';
+          targetCtx.lineWidth = 2.2;
+          targetCtx.lineCap = 'round';
+          targetCtx.beginPath();
+          targetCtx.moveTo(-13, -pet.height * 0.61);
+          targetCtx.lineTo(-5, -pet.height * 0.61);
+          targetCtx.moveTo(5, -pet.height * 0.61);
+          targetCtx.lineTo(13, -pet.height * 0.61);
+          targetCtx.stroke();
+        }
       }
+
+      targetCtx.restore();
     }
 
     function drawParticles() {
@@ -607,7 +567,6 @@
     function render() {
       ctx.clearRect(0, 0, canvas.width, canvas.height);
       hitCtx.clearRect(0, 0, hitCanvas.width, hitCanvas.height);
-
       drawPetToContext(ctx, true);
       drawPetToContext(hitCtx, false);
       drawParticles();
